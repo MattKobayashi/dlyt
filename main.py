@@ -251,11 +251,13 @@ class DlytApp:
         self.messagebox = messagebox
         self.root = tk.Tk()
         self.root.title(APP_NAME)
-        self.root.geometry("1040x760")
-        self.root.minsize(820, 640)
+        self.root.geometry("1040x700")
+        self.root.minsize(820, 600)
         self.root.configure(bg="#f7f7f5")
         self.cancel_event = threading.Event()
         self.active_thread: threading.Thread | None = None
+        self._touchpad_gesture_allowed = False
+        self._touchpad_reset_after_id: str | None = None
         self._make_variables()
         self._configure_style()
         self._build_ui()
@@ -385,7 +387,8 @@ class DlytApp:
         settings_view = ttk.Frame(body, style="App.TFrame")
         settings_view.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
         settings_view.columnconfigure(0, weight=1)
-        settings_view.rowconfigure(0, weight=1)
+        settings_view.rowconfigure(0, weight=0)
+        self.settings_view = settings_view
 
         self.settings_canvas = self.tk.Canvas(
             settings_view,
@@ -393,7 +396,7 @@ class DlytApp:
             borderwidth=0,
             highlightthickness=0,
         )
-        self.settings_canvas.grid(row=0, column=0, sticky="nsew")
+        self.settings_canvas.grid(row=0, column=0, sticky="new")
         self.settings_scrollbar = ttk.Scrollbar(
             settings_view,
             orient="vertical",
@@ -410,10 +413,133 @@ class DlytApp:
         self.settings_window = settings_window
         settings.bind("<Configure>", self._schedule_settings_layout)
         self.settings_canvas.bind("<Configure>", self._resize_settings_content)
-        self.settings_canvas.bind("<Enter>", self._enable_settings_mousewheel)
-        self.settings_canvas.bind("<Leave>", self._disable_settings_mousewheel)
+        self._install_settings_wheel_bindings(self.settings_canvas)
+        self._install_settings_wheel_bindings(settings)
+        for sequence in (
+            "<MouseWheel>",
+            "<Shift-MouseWheel>",
+            "<Button-4>",
+            "<Button-5>",
+        ):
+            self.root.bind_all(sequence, self._route_settings_wheel, add="+")
+        self.root.bind_all("<TouchpadScroll>", self._route_settings_touchpad, add="+")
         self._schedule_settings_layout()
         self._build_activity(body).grid(row=0, column=1, sticky="nsew")
+
+    def _install_settings_wheel_bindings(self, widget: Any) -> None:
+        if widget.winfo_class() in self._interactive_widget_classes():
+            for sequence in (
+                "<MouseWheel>",
+                "<Shift-MouseWheel>",
+                "<Button-4>",
+                "<Button-5>",
+            ):
+                widget.bind(sequence, self._block_settings_wheel)
+            widget.bind("<TouchpadScroll>", self._route_settings_touchpad_from_control)
+        for child in widget.winfo_children():
+            self._install_settings_wheel_bindings(child)
+
+    @staticmethod
+    def _interactive_widget_classes() -> set[str]:
+        return {
+            "Button",
+            "Checkbutton",
+            "Entry",
+            "Listbox",
+            "Scale",
+            "Scrollbar",
+            "Spinbox",
+            "TButton",
+            "TCheckbutton",
+            "TCombobox",
+            "TEntry",
+            "TScale",
+            "TScrollbar",
+            "TSpinbox",
+            "Text",
+        }
+
+    def _block_settings_wheel(self, _event: Any) -> str:
+        """Prevent form controls from consuming wheel input."""
+
+        return "break"
+
+    def _route_settings_wheel(self, event: Any) -> str | None:
+        """Route native macOS wheel events based on the pointer, not event target."""
+
+        pointer = self.root.winfo_containing(
+            self.root.winfo_pointerx(), self.root.winfo_pointery()
+        )
+        if not pointer or not self._is_in_settings_canvas(pointer):
+            return None
+        if self._has_interactive_ancestor(pointer):
+            return "break"
+        return self._scroll_settings(event)
+
+    def _route_settings_touchpad(self, event: Any) -> str | None:
+        """Route high-resolution macOS trackpad events to the settings canvas."""
+
+        pointer = self.root.winfo_containing(
+            self.root.winfo_pointerx(), self.root.winfo_pointery()
+        )
+        if not pointer or not self._is_in_settings_canvas(pointer):
+            self._end_touchpad_gesture()
+            return None
+        if not self._touchpad_gesture_allowed and self._has_interactive_ancestor(
+            pointer
+        ):
+            return "break"
+        self._touchpad_gesture_allowed = True
+        self._arm_touchpad_gesture_reset()
+        return self._scroll_settings(event, touchpad=True)
+
+    def _route_settings_touchpad_from_control(self, event: Any) -> str:
+        """Continue an already-started gesture without changing a control."""
+
+        if not self._touchpad_gesture_allowed:
+            return "break"
+        pointer = self.root.winfo_containing(
+            self.root.winfo_pointerx(), self.root.winfo_pointery()
+        )
+        if not pointer or not self._is_in_settings_canvas(pointer):
+            self._end_touchpad_gesture()
+            return "break"
+        self._arm_touchpad_gesture_reset()
+        self._scroll_settings(event, touchpad=True)
+        return "break"
+
+    def _arm_touchpad_gesture_reset(self) -> None:
+        if self._touchpad_reset_after_id:
+            self.root.after_cancel(self._touchpad_reset_after_id)
+        self._touchpad_reset_after_id = self.root.after(180, self._end_touchpad_gesture)
+
+    def _end_touchpad_gesture(self) -> None:
+        self._touchpad_gesture_allowed = False
+        self._touchpad_reset_after_id = None
+
+    def _is_in_settings_canvas(self, widget: Any) -> bool:
+        while widget:
+            if widget == self.settings_canvas:
+                return True
+            if widget == self.settings_view:
+                return False
+            parent_name = widget.winfo_parent()
+            if not parent_name:
+                return False
+            widget = self.root.nametowidget(parent_name)
+        return False
+
+    def _has_interactive_ancestor(self, widget: Any) -> bool:
+        while widget:
+            if widget.winfo_class() in self._interactive_widget_classes():
+                return True
+            if widget == self.settings_canvas:
+                return False
+            parent_name = widget.winfo_parent()
+            if not parent_name:
+                return False
+            widget = self.root.nametowidget(parent_name)
+        return False
 
     def _schedule_settings_layout(self, _event: Any = None) -> None:
         if getattr(self, "_settings_layout_pending", False):
@@ -429,11 +555,13 @@ class DlytApp:
         self._settings_layout_pending = False
         self.root.update_idletasks()
         content_height = self.settings_content.winfo_reqheight()
-        viewport_height = self.settings_canvas.winfo_height()
+        available_height = max(1, self.settings_view.winfo_height())
+        viewport_height = min(content_height, available_height)
+        self.settings_canvas.configure(height=viewport_height)
         self.settings_canvas.configure(
             scrollregion=(0, 0, self.settings_content.winfo_reqwidth(), content_height)
         )
-        should_scroll = content_height > viewport_height + 1
+        should_scroll = content_height > available_height + 1
         is_visible = bool(self.settings_scrollbar.winfo_ismapped())
         if should_scroll and not is_visible:
             self.settings_scrollbar.grid(row=0, column=1, sticky="ns")
@@ -443,17 +571,34 @@ class DlytApp:
             self.settings_canvas.yview_moveto(0)
             self._schedule_settings_layout()
 
-    def _enable_settings_mousewheel(self, _event: Any = None) -> None:
-        self.settings_canvas.bind_all("<MouseWheel>", self._scroll_settings)
-
-    def _disable_settings_mousewheel(self, _event: Any = None) -> None:
-        self.settings_canvas.unbind_all("<MouseWheel>")
-
-    def _scroll_settings(self, event: Any) -> None:
+    def _scroll_settings(self, event: Any, *, touchpad: bool = False) -> str:
         if not self.settings_scrollbar.winfo_ismapped():
-            return
-        units = -1 if event.delta > 0 else 1
+            return "break"
+        if touchpad:
+            _, delta_y = self.root.tk.call("tk::PreciseScrollDeltas", event.delta)
+            delta_y = int(delta_y)
+            if not delta_y:
+                return "break"
+            scrollregion = self.settings_canvas.bbox("all")
+            if not scrollregion:
+                return "break"
+            _left, top, _right, bottom = scrollregion
+            content_height = bottom - top
+            viewport_height = self.settings_canvas.winfo_height()
+            scrollable_height = max(1, content_height - viewport_height)
+            current_position = self.settings_canvas.yview()[0]
+            next_position = current_position - (delta_y / scrollable_height)
+            self.settings_canvas.yview_moveto(max(0.0, min(1.0, next_position)))
+            return "break"
+        event_number = getattr(event, "num", None)
+        if event_number == 4:
+            units = -1
+        elif event_number == 5:
+            units = 1
+        else:
+            units = -1 if event.delta > 0 else 1
         self.settings_canvas.yview_scroll(units, "units")
+        return "break"
 
     def _card(self, parent: Any) -> Any:
         card = self.ttk.Frame(parent, style="Card.TFrame", padding=(22, 20))
@@ -490,10 +635,12 @@ class DlytApp:
         ttk.Label(output, text="OUTPUT", style="Section.TLabel").grid(
             row=0, column=0, sticky="w"
         )
-        ttk.Label(output, text="Choose your format", style="CardTitle.TLabel").grid(
-            row=1, column=0, sticky="w", pady=(3, 14)
-        )
-        output.columnconfigure(1, weight=1)
+        output_heading = ttk.Frame(output, style="Card.TFrame")
+        output_heading.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(3, 14))
+        ttk.Label(
+            output_heading, text="Choose your format", style="CardTitle.TLabel"
+        ).pack(anchor="w")
+        output.columnconfigure(0, weight=1)
         ttk.Label(output, text="Download as", style="Body.TLabel").grid(
             row=2, column=0, sticky="w", pady=4
         )
@@ -503,13 +650,13 @@ class DlytApp:
             state="readonly",
             values=("Video + audio", "Audio only", "Video only"),
         )
-        format_box.grid(row=2, column=1, sticky="ew", pady=4)
+        format_box.grid(row=3, column=0, sticky="ew", pady=(0, 9))
         format_box.bind("<<ComboboxSelected>>", self._on_output_type_changed)
         ttk.Label(output, text="Save to", style="Body.TLabel").grid(
-            row=3, column=0, sticky="w", pady=4
+            row=4, column=0, sticky="w", pady=4
         )
         destination = ttk.Frame(output, style="Card.TFrame")
-        destination.grid(row=3, column=1, sticky="ew", pady=4)
+        destination.grid(row=5, column=0, sticky="ew", pady=(0, 4))
         destination.columnconfigure(0, weight=1)
         ttk.Entry(destination, textvariable=self.output_var).grid(
             row=0, column=0, sticky="ew", padx=(0, 8)
@@ -524,7 +671,7 @@ class DlytApp:
             output,
             text="Audio multistreams are always enabled by default.",
             style="Muted.TLabel",
-        ).grid(row=4, column=1, sticky="w", pady=(8, 0))
+        ).grid(row=6, column=0, sticky="w", pady=(8, 0))
 
         advanced_header = ttk.Frame(settings, style="App.TFrame")
         advanced_header.grid(row=2, column=0, sticky="ew", pady=(2, 8))
@@ -545,20 +692,11 @@ class DlytApp:
         self._build_advanced(self.advanced_frame)
         self.advanced_frame.grid_remove()
 
-        self.download_button = self.tk.Button(
+        self.download_button = ttk.Button(
             settings,
             text="Download",
+            style="Ghost.TButton",
             command=self._start_download,
-            height=2,
-            bg="#df7658",
-            fg="#000000",
-            activebackground="#cf684d",
-            activeforeground="#000000",
-            disabledforeground="#777777",
-            relief="flat",
-            borderwidth=0,
-            font=("Helvetica", 12, "bold"),
-            cursor="pointinghand",
         )
         self.download_button.grid(row=4, column=0, sticky="ew", pady=(16, 0))
         self.root.bind("<Command-Return>", lambda _event: self._start_download())
@@ -672,6 +810,7 @@ class DlytApp:
         log_frame.columnconfigure(0, weight=1)
         self.log_text = self.tk.Text(
             log_frame,
+            width=1,
             height=10,
             wrap="word",
             relief="flat",
